@@ -64,6 +64,20 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private var openingChannelID: BluetoothRFCOMMChannelID?
     /// 正在异步打开的目标设备
     private var openingDevice: IOBluetoothDevice?
+    /// 记忆通道的重试次数：对端刚掉线时 RFCOMM 拆链还没结束，
+    /// 新建的 DLC 会被静默丢弃（表现为「打开成功但永不回调」）。
+    /// 重试同一通道比从头扫 30 个通道快得多。
+    private var savedChannelRetries = 0
+    /// 记忆通道「打开成功但手机没回话」的重试次数。
+    /// 手机上可能正忙于另一台电脑的会话，刚打开时不会立刻下发 CONFIG，
+    /// 这时绝不能当成「通道号记错了」—— 否则会忘掉正确通道并陷入 30 通道盲扫。
+    private var savedVerifyRetries = 0
+    /// 连续失败的连接轮数（用于退避，避免狂扫打扰手机端的其它会话）
+    private var connectFailures = 0
+    /// 下一轮连接最早允许发起的时间（退避用）
+    private var nextConnectAllowedAt = Date.distantPast
+    /// 本次会话真正建立（校验通过）的时刻，用于日志里统计会话时长
+    private var connectedAt: Date?
 
     /// 手机下发的设备策略：断开后是否锁屏。
     /// 默认开启；缓存到本地是因为真正需要锁屏时链路已经断了，问不到手机。
@@ -71,6 +85,10 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         let key = "bluedesk.relay.lockOnDisconnect"
         return UserDefaults.standard.object(forKey: key) as? Bool ?? true
     }()
+
+    /// 本次连接是否已打印过策略/上限，避免心跳周期补发的帧反复刷日志
+    private var isFirstPolicy = true
+    private var isFirstConfig = true
 
     private var channel: IOBluetoothRFCOMMChannel?
     /// 整条会话走 TCP 的兜底通道（手填 Wi-Fi 或没有蓝牙时用；与 channel 互斥）
@@ -238,9 +256,18 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     func connect() {
         assert(Thread.isMainThread)
         guard !isConnected, channel == nil, pendingDevice == nil, tcp == nil else { return }
+        guard Date() >= nextConnectAllowedAt else { return }   // 退避期内不重试
 
         // 没有任何已配对设备时，退回手机上次下发的 Wi-Fi 端点
         if pairedDeviceList().isEmpty, wifiHost != nil, startWifiConnect() { return }
+
+        // 蓝牙连续多轮连不上、而手机又下发过 Wi-Fi 端点：改走整条 TCP 会话。
+        // 手机端的蓝牙 SPP 很可能正被另一台电脑（Windows）的会话占着 ——
+        // 这时再怎么扫通道也挤不进去，TCP 是独立通道，不受蓝牙会话数限制。
+        if connectFailures >= 3, wifiHost != nil, startWifiConnect() {
+            RelayLog.write("[PhoneLink] 蓝牙连续 \(connectFailures) 轮失败，改走整条 TCP 会话")
+            return
+        }
 
         connectBluetooth()
     }
@@ -249,13 +276,14 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func connectBluetooth() {
         assert(Thread.isMainThread)
         guard !isConnected, channel == nil, pendingDevice == nil, tcp == nil else { return }
+        guard Date() >= nextConnectAllowedAt else { return }
 
         let devices = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
 
         // 1) 记忆的设备（可能已取消配对 → 兜底自动发现）
         if let address = preferredAddress,
            let remembered = devices.first(where: { $0.addressString == address }) {
-            NSLog("[PhoneLink] 连接记忆设备：\(remembered.name ?? address)")
+            RelayLog.write("[PhoneLink] 连接记忆设备：\(remembered.name ?? address)")
             connect(to: remembered)
             return
         }
@@ -270,7 +298,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         //    SDP 查询会阻塞，放到后台线程避免卡主线程 UI。
         let skipAddr = lastAutoTriedAddress
         let candidates = devices.filter { $0.addressString != skipAddr }
-        NSLog("[PhoneLink] 后台 SDP 扫描 \(candidates.count) 台设备…")
+        RelayLog.write("[PhoneLink] 后台 SDP 扫描 \(candidates.count) 台设备…")
         DispatchQueue.global(qos: .utility).async {
             for device in candidates {
                 guard let addr = device.addressString else { continue }
@@ -280,14 +308,14 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 var channelID: BluetoothRFCOMMChannelID = 0
                 guard record.getRFCOMMChannelID(&channelID) == kIOReturnSuccess else { continue }
 
-                NSLog("[PhoneLink] 自动发现「\(device.name ?? "?")」提供中转服务")
+                RelayLog.write("[PhoneLink] 自动发现「\(device.name ?? "?")」提供中转服务")
                 DispatchQueue.main.async {
                     self.lastAutoTriedAddress = addr
                     self.connect(to: device)
                 }
                 return
             }
-            NSLog("[PhoneLink] 未发现提供中转服务的已配对设备（确认手机端中转服务已开启）")
+            RelayLog.write("[PhoneLink] 未发现提供中转服务的已配对设备（确认手机端中转服务已开启）")
         }
     }
 
@@ -310,7 +338,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         }
 
         // 2) 缓存 miss / 已判定过期 → 强制刷新 SDP 再查（阻塞调用，但调用方已在后台线程或菜单手动入口）
-        NSLog("[PhoneLink] 刷新 \(device.name ?? "?") 的 SDP 服务记录…")
+        RelayLog.write("[PhoneLink] 刷新 \(device.name ?? "?") 的 SDP 服务记录…")
         _ = device.performSDPQuery(nil)
 
         // performSDPQuery 是异步的，等一下让结果落地
@@ -320,14 +348,16 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         guard let record = device.getServiceRecord(for: sdpUUID) else { return nil }
         var channelID: BluetoothRFCOMMChannelID = 0
         guard record.getRFCOMMChannelID(&channelID) == kIOReturnSuccess else { return nil }
-        NSLog("[PhoneLink] SDP 刷新后找到中转服务 channel=\(channelID)")
+        RelayLog.write("[PhoneLink] SDP 刷新后找到中转服务 channel=\(channelID)")
         return channelID
     }
 
-    /// 连接指定设备（主线程调用）——「连接设备」菜单的手动入口
+    /// 连接指定设备（主线程调用）——「连接设备」菜单的手动入口。
+    /// 手动点击不受自动重连的退避限制：用户明确要求时应当立即尝试。
     func connect(to device: IOBluetoothDevice) {
         assert(Thread.isMainThread)
         guard !isConnected, channel == nil, pendingDevice == nil else { return }
+        nextConnectAllowedAt = .distantPast
         pendingDevice = device
         connectAttempt = 0
         connectProgressAt = Date()
@@ -351,7 +381,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func attemptOpenRelay() {
         guard let phone = pendingDevice, let address = phone.addressString else {
             pendingDevice = nil
-            NSLog("[PhoneLink] 目标设备无有效地址")
+            RelayLog.write("[PhoneLink] 目标设备无有效地址")
             return
         }
         connectAttempt += 1
@@ -388,8 +418,16 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         guard let channelID = nextChannel() else {
             guard !isConnected else { return }
             pendingDevice = nil
-            NSLog("[PhoneLink] 扫描完候选通道仍未找到中转服务（手机端中转页需先开启服务）")
-            self.onError?(L10n.t("error.noRelayService", phone.name ?? address))
+            // 一整轮候选通道都没连上：退避一段时间再重来。
+            // 手机上如果正被另一台电脑（Windows）占着会话，狂扫只会让两边都更糟。
+            connectFailures += 1
+            let backoff = min(30, 5 * connectFailures)
+            nextConnectAllowedAt = Date().addingTimeInterval(TimeInterval(backoff))
+            RelayLog.write("[PhoneLink] 本轮候选通道全部失败（连续第 \(connectFailures) 轮），\(backoff) 秒后再试")
+            // 首次失败和之后每 5 轮提示一次，避免通知刷屏
+            if connectFailures == 1 || connectFailures % 5 == 0 {
+                self.onError?(L10n.t("error.noRelayService", phone.name ?? address))
+            }
             return
         }
 
@@ -399,7 +437,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         var chan: IOBluetoothRFCOMMChannel?
         let status = phone.openRFCOMMChannelAsync(&chan, withChannelID: channelID, delegate: self)
         if status != kIOReturnSuccess {
-            NSLog("[PhoneLink] 通道 \(channelID) 发起打开失败：0x\(String(status, radix: 16))")
+            RelayLog.write("[PhoneLink] 通道 \(channelID) 发起打开失败：0x\(String(status, radix: 16))")
             probeNext(phone: phone, address: address)
             return
         }
@@ -412,7 +450,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func waitForAcl(phone: IOBluetoothDevice, address: String) {
         aclWaitTimer?.invalidate()
         _ = phone.openConnection()
-        NSLog("[PhoneLink] ACL 未建立，发起 page 并等待…")
+        RelayLog.write("[PhoneLink] ACL 未建立，发起 page 并等待…")
         var waited: TimeInterval = 0
         aclWaitTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
             guard let self, self.pendingDevice?.addressString == address else {
@@ -424,14 +462,14 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 timer.invalidate()
                 self.aclWaitTimer = nil
                 self.connectProgressAt = Date()
-                NSLog("[PhoneLink] ACL 已建立（等待 \(String(format: "%.1f", waited))s）")
+                RelayLog.write("[PhoneLink] ACL 已建立（等待 \(String(format: "%.1f", waited))s）")
                 self.openNextChannel()
                 return
             }
             guard waited >= 10 else { return }
             timer.invalidate()
             self.aclWaitTimer = nil
-            NSLog("[PhoneLink] ACL 10 秒未建立，手机可能不在范围内")
+            RelayLog.write("[PhoneLink] ACL 10 秒未建立，手机可能不在范围内")
             self.disconnect()
         }
     }
@@ -442,9 +480,15 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         openTimer?.invalidate()
         openTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
             guard let self, self.openingChannelID == channelID else { return }
-            NSLog("[PhoneLink] 通道 \(channelID) 3 秒无回调，跳过")
+            RelayLog.write("[PhoneLink] 通道 \(channelID) 3 秒无回调，跳过")
             self.openingChannelID = nil
             self.openingDevice = nil
+            // 记忆通道先重试两次：对端拆链期间的 DLC 会被丢掉，稍后再发通常就能通
+            if self.savedChannelRetries < 2, self.savedChannel(for: address) == channelID {
+                self.savedChannelRetries += 1
+                self.probeQueue.insert(channelID, at: 0)
+                RelayLog.write("[PhoneLink] 记忆通道 \(channelID) 重试第 \(self.savedChannelRetries) 次")
+            }
             self.probeNext(phone: phone, address: address)
         }
     }
@@ -458,7 +502,13 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         openingDevice = nil
 
         guard status == kIOReturnSuccess, let opened = channel else {
-            NSLog("[PhoneLink] 通道 \(channelID) 打开失败：0x\(String(status, radix: 16))（isConnected=\(phone.isConnected())）")
+            RelayLog.write("[PhoneLink] 通道 \(channelID) 打开失败：0x\(String(status, radix: 16))（isConnected=\(phone.isConnected())）")
+            // 记忆的通道连打开都失败 → 它已经不可用了，清掉并要求下一轮刷新 SDP，
+            // 否则会退化成 1...30 的盲扫（每个 3 秒，一轮近两分钟）
+            if forgetChannel(channelID, address: phone.addressString) {
+                scanPrepared = false
+                forceSdpRefresh = true
+            }
             probeNext(phone: phone, address: phone.addressString ?? "")
             return
         }
@@ -485,33 +535,49 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                                      unicode: true,
                                      secure: ScriptInjector.isTrusted,
                                      input: true, text: true))
-        NSLog("[PhoneLink] 已连接 \(phoneName)（RFCOMM 通道 \(channelID)，MTU \(mtu)）")
+        RelayLog.write("[PhoneLink] 已连接 \(phoneName)（RFCOMM 通道 \(channelID)，MTU \(mtu)）")
         startChannelVerify(opened, channelID: channelID, device: phone)
         startHeartbeat()
     }
 
-    /// 备好本轮候选通道：刷新的 SDP → 上次成功的 → 1...30（去重）
+    /// 备好本轮候选通道：上次成功的 → SDP 给的 → 1...30（去重）
     ///
-    /// 手机端中转服务每次重启都会重新分配通道号，macOS 的 SDP 缓存基本不可信。
-    /// 先把 ACL 拉起来再强制刷一次 SDP，命中就能一步到位；否则才退化成逐个扫。
+    /// 快捷路径：直接试记忆的通道，不查 SDP、不等 ACL，和 Windows 端一样
+    /// 「缓存地址直连」，正常重连 1 秒内就能开通道。只有记忆的通道校验失败时
+    /// 调用方才把 scanPrepared 置 false 并要求刷新 SDP，那时才走慢路径。
     private func prepareCandidates(for phone: IOBluetoothDevice, address: String) {
         guard !scanPrepared else { return }
         scanPrepared = true
-
-        if !phone.isConnected() {
-            _ = phone.openConnection()
-            Thread.sleep(forTimeInterval: 1.2)   // 后台线程，等 ACL 起来 SDP 才查得到
-        }
-        forceSdpRefresh = true
+        savedChannelRetries = 0
+        savedVerifyRetries = 0
 
         var list: [BluetoothRFCOMMChannelID] = []
-        if let sdp = relayChannelID(of: phone), !list.contains(sdp) { list.append(sdp) }
-        if let saved = savedChannel(for: address), !list.contains(saved) { list.append(saved) }
+        if let saved = savedChannel(for: address) { list.append(saved) }
+
+        // 只有没有记忆通道、或记忆通道已被判定过期时才值得查 SDP。
+        // SDP 查询依赖经典蓝牙 ACL：ACL 没起来时 `performSDPQuery` 必然查不到，
+        // 还要白等 2 秒 —— 冷重连时这一下就把「秒连」拖成了十几秒。
+        if list.isEmpty || forceSdpRefresh {
+            waitForAclBeforeSdp(phone: phone)
+            if let sdp = relayChannelID(of: phone), !list.contains(sdp) { list.append(sdp) }
+        }
+
         for id in BluetoothRFCOMMChannelID(1)...BluetoothRFCOMMChannelID(30) where !list.contains(id) {
             list.append(id)
         }
         probeQueue = list
-        NSLog("[PhoneLink] 通道探测队列：\(list.prefix(4).map(String.init).joined(separator: ","))…（共 \(list.count) 个）")
+        RelayLog.write("[PhoneLink] 通道探测队列：\(list.prefix(4).map(String.init).joined(separator: ","))…（共 \(list.count) 个）")
+    }
+
+    /// 查 SDP 之前先把 ACL 拉起来（后台线程调用，最多等 2 秒）
+    private func waitForAclBeforeSdp(phone: IOBluetoothDevice) {
+        guard !phone.isConnected() else { return }
+        _ = phone.openConnection()
+        let deadline = Date().addingTimeInterval(2)
+        while !phone.isConnected(), Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        RelayLog.write("[PhoneLink] SDP 前置 ACL 等待完成（已建立=\(phone.isConnected())）")
     }
 
     private func nextChannel() -> BluetoothRFCOMMChannelID? {
@@ -544,63 +610,117 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func forgetChannel(_ id: BluetoothRFCOMMChannelID, address: String?) -> Bool {
         guard let address, savedChannel(for: address) == id else { return false }
         UserDefaults.standard.removeObject(forKey: "relayChannel." + address)
-        NSLog("[PhoneLink] 清除记错的通道号 \(id)")
+        RelayLog.write("[PhoneLink] 清除记错的通道号 \(id)")
         return true
     }
 
-    /// 控制链路心跳：每 10 秒发一次 PING，45 秒收不到任何帧就判定链路已死。
+    /// 控制链路心跳：每 10 秒发一次 PING。
     ///
-    /// macOS 并不总会在对端进程消失时回调 `rfcommChannelClosed`，
-    /// 控制链路会一直显示「已连接」却再也收不到数据 —— 手机改过的传输上限、
-    /// 设备策略都同步不过来，表现就是 PC 一直按旧值限制。
-    /// 手机收到 PING 会回 PONG 并顺带补发最新的 CONFIG / DEVICE_POLICY。
+    /// 判定「链路已死」的规则刻意保守 —— 旧版「45 秒没收到任何帧就断开」会造成
+    /// 大量误杀：手机息屏 / 进 Doze 时只是**暂时不回 PING**，RFCOMM 通道和 ACL
+    /// 其实都还好端端开着。这时把通道拆掉再重连，手机根本没醒，重连必然失败，
+    /// 于是变成「每隔一分钟断一次、断了还连不回来」的死循环。
+    ///
+    /// 现在只有这两种情况才算真断：
+    ///   1. 通道已关闭 / 设备已断开（物理链路没了）；
+    ///   2. 空转超过 5 分钟（链路名义上在，但数据已经过不去了）。
+    /// 其余情况继续 PING 等手机醒过来，链路能自己恢复。
     private func startHeartbeat() {
         heartbeatTimer?.invalidate()
         lastInboundAt = Date()
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             guard let self, self.isConnected else { return }
             let idle = Date().timeIntervalSince(self.lastInboundAt)
-            guard idle < 45 else {
-                NSLog("[PhoneLink] 控制链路 \(Int(idle)) 秒无任何响应，判定已断开")
-                self.onControlLinkLost?()
-                self.disconnect()
+
+            if idle < 30 {
+                self.sendFrame(Protocol.ping())
                 return
             }
-            self.sendFrame(Protocol.ping())
+
+            // 长时间没收到任何帧：先看物理链路还在不在
+            if self.controlLinkIsOpen {
+                if idle >= 300 {
+                    RelayLog.write("[PhoneLink] 控制链路 \(Int(idle)) 秒无任何响应（通道仍开），强制重连")
+                    self.onControlLinkLost?()
+                    self.disconnect()
+                } else {
+                    // 手机可能息屏/进 Doze，暂时不回 PING。通道还开着就继续探，
+                    // 拆掉反而更糟：手机没醒，重连必然失败，只能空转
+                    self.sendFrame(Protocol.ping())
+                }
+                return
+            }
+
+            RelayLog.write("[PhoneLink] 控制链路 \(Int(idle)) 秒无响应且通道已失效，判定断开")
+            self.onControlLinkLost?()
+            self.disconnect()
         }
     }
 
+    /// 控制链路的物理通道是否还开着（蓝牙看通道 + ACL，Wi-Fi 看 socket）
+    private var controlLinkIsOpen: Bool {
+        if let channel { return channel.isOpen() }
+        if let tcp { return tcp.isOpen }
+        return false
+    }
+
     /// 校验刚打开的通道是不是真的连到了手机的中转服务。
-    /// 手机 accept 后会立刻下发 CONFIG + NET_INFO；1.5 秒内一帧都没收到，
+    /// 手机 accept 后会立刻下发 CONFIG + NET_INFO；窗口内一帧都没收到，
     /// 说明这个通道号不是中转服务（缓存过期时，手机上别的服务也会打开成功）。
+    ///
+    /// 窗口长度分两种：
+    ///   - 记忆通道（上次验证通过的）：给 6 秒，且失败先重试同一条通道。
+    ///     手机可能正忙于另一台电脑（Windows）的会话，刚 accept 时不一定马上回话；
+    ///     旧版一律 1.5 秒判死并**忘掉**这条正确通道，随后陷入 30 通道盲扫 ——
+    ///     实测日志里正是它把一次几秒的重连拖成了三分半。
+    ///   - 扫描出来的陌生通道：1.5 秒即可，避免白等。
     private func startChannelVerify(_ opened: IOBluetoothRFCOMMChannel,
                                     channelID: BluetoothRFCOMMChannelID,
                                     device: IOBluetoothDevice) {
         verifyTimer?.invalidate()
         sawInboundFrame = false
-        verifyTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+        isFirstPolicy = true
+        isFirstConfig = true
+
+        let address = device.addressString ?? ""
+        let isSaved = savedChannel(for: address) == channelID
+        let window: TimeInterval = isSaved ? 6 : 1.5
+
+        verifyTimer = Timer.scheduledTimer(withTimeInterval: window, repeats: false) { [weak self] _ in
             guard let self, self.channel === opened, self.isConnected else { return }
 
             if self.sawInboundFrame {
                 // 确认可用：记住通道号，本轮探测结束。
                 // 这里是唯一的上报点：通道刚打开时还不能算「已连接」，
                 // 手机上的其它服务同样会 accept，打开成功不代表接到了中转服务。
-                self.rememberChannel(channelID, address: device.addressString)
+                self.rememberChannel(channelID, address: address)
                 self.scanPrepared = false
                 self.probeQueue = []
                 self.connectAttempt = 0
-                NSLog("[PhoneLink] 通道 \(channelID) 校验通过，已记住")
+                self.connectFailures = 0
+                self.savedVerifyRetries = 0
+                self.nextConnectAllowedAt = .distantPast
+                self.connectedAt = Date()
+                RelayLog.write("[PhoneLink] 通道 \(channelID) 校验通过，已记住")
                 self.onStateChange?(true, self.phoneName)
                 return
             }
 
-            NSLog("[PhoneLink] 通道 \(channelID) 已打开但手机无响应，试下一个")
-            // 记错了通道号就忘掉，否则每轮都从这个错的开头试；
-            // 同时强制刷新 SDP —— 手机端中转服务重启后通道号会变，缓存不可信
-            if self.forgetChannel(channelID, address: device.addressString) {
-                self.scanPrepared = false
-                self.forceSdpRefresh = true
+            // 记忆通道静默：先重试同一条，不换通道也不清记忆
+            if isSaved, self.savedVerifyRetries < 2 {
+                self.savedVerifyRetries += 1
+                RelayLog.write("[PhoneLink] 记忆通道 \(channelID) \(Int(window)) 秒无回应，重试第 \(self.savedVerifyRetries) 次")
+                self.probeQueue.insert(channelID, at: 0)
+            } else {
+                RelayLog.write("[PhoneLink] 通道 \(channelID) 已打开但手机无响应，试下一个")
+                // 记错了通道号就忘掉，否则每轮都从这个错的开头试；
+                // 同时强制刷新 SDP —— 手机端中转服务重启后通道号会变，缓存不可信
+                if self.forgetChannel(channelID, address: address) {
+                    self.scanPrepared = false
+                    self.forceSdpRefresh = true
+                }
             }
+
             // 先拆掉本地通道（不报「已断开」，因为从没报过「已连接」），再换下一个通道号
             self.stopWriter()
             opened.setDelegate(nil)
@@ -612,7 +732,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
             self.netInfoReceived = false
 
             self.pendingDevice = device
-            self.probeNext(phone: device, address: device.addressString ?? "")
+            self.probeNext(phone: device, address: address)
         }
     }
 
@@ -627,6 +747,12 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     /// `silent` = true 时不上报「已断开」：从蓝牙切到 Wi-Fi 用，
     /// 否则菜单栏会闪一条断开提示，其实只是换了条通道。
     private func disconnect(silent: Bool) {
+        // 每次拆链都留一行现场：排查「频繁掉线」时最关键的是知道是谁、在什么状态下拆的，
+        // 以及这条会话活了多久（几秒就断 = 被对端顶掉；几小时才断 = 手机睡过去了）
+        let lived = connectedAt.map { String(format: "会话时长 %.0fs", Date().timeIntervalSince($0)) } ?? "会话未建立"
+        RelayLog.write("[PhoneLink] 拆链 silent=\(silent) 已连接=\(isConnected)"
+                       + " 通道=\(channel != nil) tcp=\(tcp != nil) 连接中=\(pendingDevice != nil) \(lived)")
+        connectedAt = nil
         pendingDevice = nil
         connectAttempt = 0
         verifyTimer?.invalidate()
@@ -698,12 +824,12 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 DispatchQueue.main.async {
                     self.wifiFailures += 1
                     self.wifiCooldownUntil = Date().addingTimeInterval(60)
-                    NSLog("[PhoneLink] Wi-Fi \(host):\(port) 连不上（第 \(self.wifiFailures) 次），回落蓝牙")
+                    RelayLog.write("[PhoneLink] Wi-Fi \(host):\(port) 连不上（第 \(self.wifiFailures) 次），回落蓝牙")
                     if self.wifiFailures >= 3 {
                         self.wifiHost = nil
                         self.wifiPort = 0
                         self.wifiFailures = 0
-                        NSLog("[PhoneLink] Wi-Fi 连续失败，已清除端点记忆")
+                        RelayLog.write("[PhoneLink] Wi-Fi 连续失败，已清除端点记忆")
                     }
                     self.connectBluetooth()
                 }
@@ -732,6 +858,8 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         chunkSize = dataLinkChunkSize      // 整条走 TCP，直接按 64 KB 分块
         wifiFailures = 0
         wifiCooldownUntil = .distantPast
+        connectFailures = 0
+        nextConnectAllowedAt = .distantPast
         startWriter(.tcp(conn))
         startTcpReader(conn)
         startHeartbeat()
@@ -741,7 +869,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         sendFrame(Protocol.agentInfo(script: true, platform: "mac", unicode: true,
                                      secure: ScriptInjector.isTrusted,
                                      input: true, text: true))
-        NSLog("[PhoneLink] 已连接 \(phoneName)（Wi-Fi \(host):\(port)，整条兜底模式）")
+        RelayLog.write("[PhoneLink] 已连接 \(phoneName)（Wi-Fi \(host):\(port)，整条兜底模式）")
     }
 
     /// Wi-Fi 读线程：阻塞 recv → 喂同一个解析器 → 回主线程处理
@@ -760,7 +888,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
             }
             DispatchQueue.main.async {
                 guard self.isConnected, self.tcp === conn else { return }
-                NSLog("[PhoneLink] Wi-Fi 通道关闭")
+                RelayLog.write("[PhoneLink] Wi-Fi 通道关闭")
                 self.onControlLinkLost?()
                 self.disconnect()
             }
@@ -790,25 +918,33 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         guard channel != nil else { return }
 
         if port <= 0 || ips.isEmpty {
+            let hadEndpoint = wifiHost != nil
             wifiHost = nil
             wifiPort = 0
             let hadDataLink = dataLink != nil
             closeDataLink()
             closeInputLink()
             if hadDataLink { onStateChange?(true, phoneName) }
-            NSLog("[PhoneLink] 手机未提供 Wi-Fi 端点（可能没连 Wi-Fi），继续走蓝牙")
+            // 心跳每 10 秒补发一次 NET_INFO，状态没变就不重复打日志
+            if hadEndpoint {
+                RelayLog.write("[PhoneLink] 手机未提供 Wi-Fi 端点（可能没连 Wi-Fi），继续走蓝牙")
+            }
             return
         }
 
         let host = preferLanAddress(ips)
-        if host != wifiHost || port != wifiPort {
+        let changed = host != wifiHost || port != wifiPort
+        if changed {
             wifiCooldownUntil = .distantPast
             wifiFailures = 0
             dataLinkRetryAt = .distantPast
         }
         wifiHost = host
         wifiPort = port
-        NSLog("[PhoneLink] 手机提供 Wi-Fi 端点 \(host):\(port)，尝试建立数据链路")
+        // 端点没变就不用每次心跳都打一行日志（心跳现在每 10 秒补发一次 NET_INFO）
+        if changed {
+            RelayLog.write("[PhoneLink] 手机提供 Wi-Fi 端点 \(host):\(port)，尝试建立数据链路")
+        }
         ensureDataLink()
         ensureInputLink()
     }
@@ -861,10 +997,15 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 self.dataLinkConnecting = false
                 guard ok else {
                     conn.close()
-                    self.dataLinkRetryAt = Date().addingTimeInterval(5)
-                    NSLog("[PhoneLink] 数据链路 \(host):\(port) 连不上，5 秒后重试")
+                    // 退避：路由器开了客户端隔离时这台 Mac 根本到不了手机（No route to host），
+                    // 每 10 秒重试一次既没用又刷日志，逐步拉长到 60 秒
+                    self.wifiFailures += 1
+                    let backoff = min(60, 5 * self.wifiFailures)
+                    self.dataLinkRetryAt = Date().addingTimeInterval(TimeInterval(backoff))
+                    RelayLog.write("[PhoneLink] 数据链路 \(host):\(port) 连不上，\(backoff) 秒后重试")
                     return
                 }
+                self.wifiFailures = 0
                 guard self.isConnected, self.channel != nil,
                       self.netInfoReceived, self.dataLink == nil else {
                     conn.close()
@@ -923,7 +1064,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         inputLinkRetryAt = .distantPast
         startInputLinkReader(link)
         startInputHeartbeat()
-        NSLog("[PhoneLink] 输入车道已建立（\(host):\(port)）")
+        RelayLog.write("[PhoneLink] 输入车道已建立（\(host):\(port)）")
     }
 
     /// 每 500ms 回一次 INPUT_STATE：只在收到输入时回包的话，
@@ -984,7 +1125,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         dataLink = link
         dataLinkRetryAt = .distantPast
         startDataLinkReader(link)
-        NSLog("[PhoneLink] 数据链路已建立（\(host):\(port)）")
+        RelayLog.write("[PhoneLink] 数据链路已建立（\(host):\(port)）")
         onStateChange?(true, phoneName)   // 刷新菜单里的通道描述
     }
 
@@ -1016,7 +1157,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         dataLink = nil
         link.close()
         dataLinkRetryAt = Date().addingTimeInterval(5)
-        NSLog("[PhoneLink] 数据链路断开，5 秒后重试")
+        RelayLog.write("[PhoneLink] 数据链路断开，5 秒后重试")
         if isConnected { onStateChange?(true, phoneName) }
     }
 
@@ -1042,6 +1183,14 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         inputLinkRetryAt = .distantPast
     }
 
+    /// 系统/屏幕唤醒后调用：重置空闲计时并补一次心跳。
+    /// 休眠期间收不到任何帧，不重置就会被当成链路已死。
+    func noteWake() {
+        guard isConnected else { return }
+        lastInboundAt = Date()
+        sendFrame(Protocol.ping())
+    }
+
     /// 定时重连入口（状态未连接时尝试一次；数据链路另行重试）
     func ensureConnected() {
         if pendingDevice != nil {
@@ -1049,9 +1198,17 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
             // 没有看门狗就会一直停在「连接中」，只能重启应用才恢复。
             let idle = Date().timeIntervalSince(connectProgressAt)
             if idle < 25 { return }
-            NSLog("[PhoneLink] 连接尝试 \(Int(idle)) 秒无进展，重置后重试")
+            RelayLog.write("[PhoneLink] 连接尝试 \(Int(idle)) 秒无进展，重置后重试")
             disconnect()
         } else if !isConnected {
+            // 状态不一致的兜底：通道还挂着但已经不算连接时，connect() 会因为
+            // `channel == nil` 的判断永久返回，从此再也不发起连接。
+            // 这里主动清干净，保证定时器每一轮都真的有机会连一次。
+            if channel != nil || tcp != nil {
+                RelayLog.write("[PhoneLink] 检测到残留通道（channel=\(channel != nil)，tcp=\(tcp != nil)），清理后重连")
+                disconnect()
+                return
+            }
             connect()
         }
         ensureDataLink()
@@ -1278,7 +1435,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 guard current else { return }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.isConnected else { return }
-                    NSLog("[PhoneLink] 写入持续失败，判定链路中断")
+                    RelayLog.write("[PhoneLink] 写入持续失败，判定链路中断")
                     self.onError?(L10n.t("error.sendInterrupted"))
                     self.disconnect()
                 }
@@ -1313,7 +1470,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                                   generation: Int) -> Bool {
         let data = Protocol.encode(frame)
         guard data.count <= Int(UInt16.max) else {
-            NSLog("[PhoneLink] 帧过大 \(data.count) 字节，已丢弃")
+            RelayLog.write("[PhoneLink] 帧过大 \(data.count) 字节，已丢弃")
             return true
         }
 
@@ -1329,7 +1486,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 // MTU 估计偏大（部分机型协商出的值偏乐观）：减半重试
                 guard mtu > 64 else { return false }
                 mtu = max(64, mtu / 2)
-                NSLog("[PhoneLink] 单次写入被拒，MTU 降到 \(mtu)")
+                RelayLog.write("[PhoneLink] 单次写入被拒，MTU 降到 \(mtu)")
             case .fatal:
                 return false
             }
@@ -1370,7 +1527,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
             if status == kIOReturnSuccess { return .ok }
 
             attempts += 1
-            NSLog("[PhoneLink] 写入失败 0x\(String(UInt32(bitPattern: Int32(truncatingIfNeeded: status)), radix: 16))"
+            RelayLog.write("[PhoneLink] 写入失败 0x\(String(UInt32(bitPattern: Int32(truncatingIfNeeded: status)), radix: 16))"
                   + "（第 \(attempts) 次，长度 \(piece.count)，MTU \(mtu)）")
 
             switch status {
@@ -1414,7 +1571,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     }
 
     func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
-        NSLog("[PhoneLink] 通道关闭")
+        RelayLog.write("[PhoneLink] 通道关闭")
         if isConnected {
             // 主动断开时先 setDelegate(nil)，走不到这里；能到就是手机端掉线
             onControlLinkLost?()
@@ -1474,9 +1631,14 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         case Protocol.FrameType.devicePolicy:
             guard let obj = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
                   let lock = obj["lockOnDisconnect"] as? Bool else { return }
+            // 心跳会周期性补发策略帧，值没变就不刷日志
+            let changed = lockOnDisconnect != lock
             lockOnDisconnect = lock
             UserDefaults.standard.set(lock, forKey: "bluedesk.relay.lockOnDisconnect")
-            NSLog("[PhoneLink] 设备策略：断开后锁屏 = \(lock)")
+            if changed || isFirstPolicy {
+                isFirstPolicy = false
+                RelayLog.write("[PhoneLink] 设备策略：断开后锁屏 = \(lock)")
+            }
 
         // 手机下发的脚本步骤：本机用 CGEvent 注入，执行完回 ACK
         case Protocol.FrameType.scriptStep:
@@ -1490,7 +1652,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                     ok = true
                 } catch {
                     err = error.localizedDescription
-                    NSLog("[PhoneLink] 脚本步骤执行失败：\(error.localizedDescription)")
+                    RelayLog.write("[PhoneLink] 脚本步骤执行失败：\(error.localizedDescription)")
                 }
             } else {
                 err = "步骤载荷解析失败"
@@ -1517,14 +1679,14 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
             let on = request?["on"] as? Bool ?? false
             if on {
                 let started = ScriptRecorder.shared.start()
-                NSLog(started ? "[PhoneLink] 开始录制脚本" : "[PhoneLink] 录制启动失败")
+                RelayLog.write(started ? "[PhoneLink] 开始录制脚本" : "[PhoneLink] 录制启动失败")
                 reply(Protocol.recordResult(
                     ok: started,
                     recording: started,
                     err: started ? nil : "需要辅助功能权限，或事件监听被系统拒绝"
                 ), to: source)
             } else if let result = ScriptRecorder.shared.stop() {
-                NSLog("[PhoneLink] 录制完成：\(result.steps) 步")
+                RelayLog.write("[PhoneLink] 录制完成：\(result.steps) 步")
                 reply(Protocol.recordResult(
                     ok: true,
                     recording: false,
@@ -1560,12 +1722,18 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         case Protocol.FrameType.config:
             guard let obj = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
                   let max = obj["maxBytes"] as? Int else { return }
-            phoneLimit = max > 0 ? max : 0
-            NSLog("[PhoneLink] 手机端传输上限：\(phoneLimit > 0 ? "\(phoneLimit) B" : "不限")")
+            let newLimit = max > 0 ? max : 0
+            // 心跳会周期性补发 CONFIG 帧，值没变就不刷日志
+            let changed = phoneLimit != newLimit
+            phoneLimit = newLimit
+            if changed || isFirstConfig {
+                isFirstConfig = false
+                RelayLog.write("[PhoneLink] 手机端传输上限：\(phoneLimit > 0 ? "\(phoneLimit) B" : "不限")")
+            }
 
         case Protocol.FrameType.error:
             let message = String(decoding: frame.payload, as: UTF8.self)
-            NSLog("[PhoneLink] 手机端返回错误：\(message)")
+            RelayLog.write("[PhoneLink] 手机端返回错误：\(message)")
             onError?(L10n.t("error.phoneRejected", message))
 
         default:
@@ -1660,7 +1828,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
     private func handleBatchMeta(_ frame: Protocol.Frame, from source: FrameSource) {
         guard let obj = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any],
               let id = obj["id"] as? String, !id.isEmpty else {
-            NSLog("[PhoneLink] BATCH_META 缺少 id，已忽略")
+            RelayLog.write("[PhoneLink] BATCH_META 缺少 id，已忽略")
             return
         }
         let declared = obj["bytes"] as? Int ?? 0
@@ -1672,7 +1840,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         pendingRelativePath = nil
         ignoreCurrentFile = false
         if frame.needAck { reply(Protocol.ack(of: frame.type), to: source) }
-        NSLog("[PhoneLink] 开始接收文件夹「\(folder)」：\(obj["files"] as? Int ?? 0) 个文件 / \(declared) B")
+        RelayLog.write("[PhoneLink] 开始接收文件夹「\(folder)」：\(obj["files"] as? Int ?? 0) 个文件 / \(declared) B")
     }
 
     private func handleBatchEnd(_ frame: Protocol.Frame, from source: FrameSource) {
@@ -1688,7 +1856,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
         let obj = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any]
         let endId = (obj?["id"] as? String) ?? ""
         if !endId.isEmpty, endId != current.id {
-            NSLog("[PhoneLink] BATCH_END id 不匹配（\(endId) ≠ \(current.id)），已忽略")
+            RelayLog.write("[PhoneLink] BATCH_END id 不匹配（\(endId) ≠ \(current.id)），已忽略")
             return
         }
         guard !current.discarding else { return }
@@ -1699,7 +1867,7 @@ final class PhoneLink: NSObject, IOBluetoothRFCOMMChannelDelegate {
                 at: current.root.appendingPathComponent(dir, isDirectory: true),
                 withIntermediateDirectories: true)
         }
-        NSLog("[PhoneLink] 文件夹「\(current.folder)」接收完成："
+        RelayLog.write("[PhoneLink] 文件夹「\(current.folder)」接收完成："
               + "\(current.receivedFiles) 个文件 / \(current.receivedBytes) B")
         onFolder?(current.root.path, current.receivedFiles)
     }

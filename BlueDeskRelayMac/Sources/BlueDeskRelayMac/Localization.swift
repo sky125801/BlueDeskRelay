@@ -56,6 +56,7 @@ enum L10n {
             "menu.sendClipboard": "发送剪贴板内容 (Ctrl+Opt+B)",
             "menu.sendFile": "发送文件…",
             "menu.sendFinderSelection": "发送 Finder 选中的文件 (Ctrl+Opt+F)",
+            "menu.openLog": "打开连接日志",
             "menu.quit": "退出",
             "common.cancel": "取消",
 
@@ -131,6 +132,7 @@ enum L10n {
             "menu.sendClipboard": "Send Clipboard (Ctrl+Opt+B)",
             "menu.sendFile": "Send File…",
             "menu.sendFinderSelection": "Send Finder Selection (Ctrl+Opt+F)",
+            "menu.openLog": "Open Connection Log",
             "menu.quit": "Quit",
             "common.cancel": "Cancel",
 
@@ -206,6 +208,7 @@ enum L10n {
             "menu.sendClipboard": "クリップボードを送信 (Ctrl+Opt+B)",
             "menu.sendFile": "ファイルを送信…",
             "menu.sendFinderSelection": "Finder の選択項目を送信 (Ctrl+Opt+F)",
+            "menu.openLog": "接続ログを開く",
             "menu.quit": "終了",
             "common.cancel": "キャンセル",
 
@@ -281,6 +284,7 @@ enum L10n {
             "menu.sendClipboard": "클립보드 전송 (Ctrl+Opt+B)",
             "menu.sendFile": "파일 전송…",
             "menu.sendFinderSelection": "Finder 선택 항목 전송 (Ctrl+Opt+F)",
+            "menu.openLog": "연결 로그 열기",
             "menu.quit": "종료",
             "common.cancel": "취소",
 

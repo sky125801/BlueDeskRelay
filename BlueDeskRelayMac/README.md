@@ -74,6 +74,12 @@ cd BlueDeskRelayMac
   只有通道关闭 / 设备消失才判定断线。文件按块从磁盘流式读取，待写队列有上限（背压），
   内存占用与文件大小无关
 - 注意：SPP 通道实测约 50~200 KB/s，适合文本与几十 MB 以内的文件
+- 断线判定：每 10 秒发一次 PING，但**不**以「多久没收到帧」直接判死 ——
+  手机息屏 / 进 Doze 只是暂时不回 PING，通道和 ACL 都还开着，
+  这时拆链重连必然失败（手机没醒），只会变成反复掉线的死循环。
+  只有「通道已关闭」或「空转超过 5 分钟」才判定断开
+- 连接日志：菜单「打开连接日志」→ `~/Library/Logs/BlueDeskRelay.log`
+  （超过 1 MB 轮转，保留一份 `.1`），连接 / 拆链 / 重连过程都有时间线
 
 ## 源码结构
 
@@ -84,6 +90,7 @@ Sources/BlueDeskRelayMac/
   Localization.swift  四语文案表（zh / en / ja / ko）
   PhoneLink.swift     IOBluetooth RFCOMM 连接 / 收发 / 自动重连
   Protocol.swift      传输协议编解码（与手机端逐字节对齐）+ 文件组装器
+  RelayLog.swift      落盘连接日志（~/Library/Logs/BlueDeskRelay.log）
 Resources/
   zh_CN.lproj/ en.lproj/ ja.lproj/ ko.lproj/  → InfoPlist.strings（系统级文案）
 ```

@@ -377,7 +377,8 @@ public sealed class RelayApp : Form
     private void OnClipboardReceived(string text) => Post(() =>
     {
         _suppressedClipboard = text;
-        if (!TrySetClipboard(text)) RelayLog.Write("剪贴板同步写入本机失败");
+        if (TrySetClipboard(text)) RelayLog.Write($"剪贴板同步写入 {text.Length} 字");
+        else RelayLog.Write("剪贴板同步写入本机失败");
 
         var link = HttpUrl(text);
         if (link == null || link == _lastClipboardLink) return;

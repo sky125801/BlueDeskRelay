@@ -23,6 +23,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var connectSubmenu: NSMenu?
     private var reconnectTimer: Timer?
 
+    /// 阻止 App Nap 的持有令牌：菜单栏应用长时间无交互会被降频，
+    /// 心跳定时器与蓝牙回调跟着被推迟，容易被误判成「链路无响应」
+    private var activityToken: NSObjectProtocol?
+
+    /// 手机在线期间的防睡眠令牌（见 [holdSystemAwake]）
+    private var awakeToken: NSObjectProtocol?
+    private var awakeReleaseWork: DispatchWorkItem?
+
+    /// 待执行的锁屏任务（重连成功则取消）
+    private var pendingLockWork: DispatchWorkItem?
+    /// 上次弹「手机连接已断开」的时间：链路抖动时避免通知刷屏
+    private var lastDropNoticeAt = Date.distantPast
+
     /// 手机未连接时先排队的文件，连上后自动补发
     private var pendingFiles: [URL] = []
     /// 上一次的连接状态：数据链路切换也会触发 onStateChange，避免重复弹「已连接」
@@ -38,6 +51,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+
+        // 菜单栏应用默认会进入 App Nap：定时器最长可被延后到分钟级，
+        // 蓝牙数据回调也会堆积，表现为连得好好的链路突然「48 秒无响应」。
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
+            reason: "维持中转链路心跳"
+        )
 
         // 没有「辅助功能」授权时 CGEvent 注入会被系统静默丢弃：手机端的 Wi-Fi 输入
         // 车道会收到 ok=0 并主动回落 HID（表现就是「明明同局域网却一直走蓝牙」）。
@@ -110,6 +130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(sendSelectedItem)
 
         menu.addItem(.separator())
+        let logItem = NSMenuItem(title: L10n.t("menu.openLog"), action: #selector(openLog), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
+
         let quit = NSMenuItem(title: L10n.t("menu.quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
         menu.autoenablesItems = false
@@ -129,6 +153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 手机侧回调
         link.onStateChange = { [weak self] connected, name in
             self?.updateStatus(connected: connected, name: name)
+            self?.holdSystemAwake(connected)
         }
         link.onText = { [weak self] text in
             self?.receiveText(text)
@@ -170,15 +195,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // 手机掉线（蓝牙断开）→ 按手机端配置决定是否锁屏
         link.onControlLinkLost = { [weak self] in
-            self?.lockScreenIfNeeded()
+            self?.scheduleScreenLock()
+            // 断开后立刻补一次，不等下一轮定时器
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.link.ensureConnected() }
         }
 
         // 自动连接 + 断线重连（加 common mode，拖菜单时不暂停）
         link.connect()
-        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+        // 2 秒一轮：缓存通道可用时 ACL + 校验 1 秒出头就能连上，
+        // 间隔太长会明显比 Windows 端慢（对端 5 秒一轮且是直连）
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.link.ensureConnected()
         }
         RunLoop.main.add(reconnectTimer!, forMode: .common)
+
+        // 系统/屏幕唤醒后重置空闲计时并补一次心跳：
+        // 睡眠期间本来就收不到帧，不重置会被直接判成「链路无响应」
+        let wakeCenter = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.link.noteWake()
+            }
+        }
     }
 
     // MARK: - 全局热键
@@ -248,6 +286,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if connected {
             // 数据链路建立/断开也会走到这里，只在真正从断开变成连接时提示
             if !phoneConnected {
+                pendingLockWork?.cancel()   // 连回来了，别再锁屏
+                pendingLockWork = nil
                 notify(L10n.t("app.name"), L10n.t("status.connected", name))
 
                 // 右键 / 快捷键送来的文件可能在连接前就排队了，这里补发
@@ -258,9 +298,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         } else if phoneConnected {
-            notify(L10n.t("app.name"), L10n.t("status.phoneDisconnected"))
+            // 链路抖动时断开通知会连续弹，1 分钟内只提示一次
+            if Date().timeIntervalSince(lastDropNoticeAt) > 60 {
+                lastDropNoticeAt = Date()
+                notify(L10n.t("app.name"), L10n.t("status.phoneDisconnected"))
+            }
         }
         phoneConnected = connected
+    }
+
+    /// 手机在线时阻止系统闲置睡眠。
+    ///
+    /// macOS 的「Idle Sleep」会直接掐断蓝牙 RFCOMM：手机和 Mac 挨着也会掉线，
+    /// 醒来后心跳立刻判定「几十秒无响应」，表现就是连接频繁自动断开又重连。
+    /// 手机端和 Windows 端都不睡眠蓝牙，所以只有 Mac 上出现这个问题。
+    private func holdSystemAwake(_ on: Bool) {
+        awakeReleaseWork?.cancel()
+        awakeReleaseWork = nil
+        if on {
+            guard awakeToken == nil else { return }
+            awakeToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiated, .suddenTerminationDisabled],
+                reason: "手机在线，保持蓝牙链路"
+            )
+            NSLog("[BlueDesk Relay] 手机在线，已阻止系统闲置睡眠")
+        } else {
+            // 断开后先撑 10 分钟：重连期间系统睡下去就再也连不回来
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let token = self.awakeToken else { return }
+                ProcessInfo.processInfo.endActivity(token)
+                self.awakeToken = nil
+            }
+            awakeReleaseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: work)
+        }
     }
 
     // MARK: - NSMenuDelegate（「连接设备」子菜单展开时动态重建）
@@ -332,6 +403,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         link.disconnectManual()
     }
 
+    /// 菜单「打开日志」：用默认程序打开落盘日志，方便反馈连接问题
+    @objc private func openLog() {
+        let url = RelayLog.fileURL
+        if !FileManager.default.fileExists(atPath: url.path) {
+            RelayLog.write("[AppDelegate] 用户打开日志（暂无历史记录）")
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     // MARK: - 断开锁屏
 
     /// 应用正在退出：手机链路随进程关闭，此时不能锁屏
@@ -343,10 +423,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 手机端可配置（默认开启）：蓝牙控制链路断开时锁定当前 Mac。
     /// 只响应「手机掉线」，菜单里主动断开、退出应用都不锁。
-    private func lockScreenIfNeeded() {
+    ///
+    /// 延迟 25 秒执行：链路偶发抖动（手机息屏、信号短暂中断）时往往几秒就自己连回来了，
+    /// 立刻锁屏会把用户直接踢出桌面 —— 而且锁屏后 Mac 更容易进入睡眠，
+    /// 重连反而更连不上。期间只要重新连上就取消。
+    private func scheduleScreenLock() {
         guard !isTerminating, link.lockOnDisconnect else { return }
-        NSLog("[AppDelegate] 手机链断开，锁定屏幕")
-        ScreenLock.lock()
+        pendingLockWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isTerminating, !self.link.isConnected else { return }
+            NSLog("[AppDelegate] 手机链路断开 25 秒仍未恢复，锁定屏幕")
+            RelayLog.write("[AppDelegate] 链路断开 25 秒未恢复，锁屏")
+            ScreenLock.lock()
+        }
+        pendingLockWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: work)
     }
 
     // MARK: - 发送
@@ -519,6 +610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pasteboard.setString(text, forType: .string)
         suppressedClipboard = text
         lastPasteboardChange = pasteboard.changeCount
+        RelayLog.write("[AppDelegate] 剪贴板同步写入 \(text.count) 字")
     }
 
     /// 手机复制的是网址：弹一条带「用浏览器打开」按钮的通知。
